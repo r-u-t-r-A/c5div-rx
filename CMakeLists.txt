@@ -34,6 +34,7 @@ add_library(c5core STATIC
   src/frame.c
   src/jumpers.c
   src/chanlink.c
+  src/h264.c
   src/source.c
   src/source_synth.c
   src/source_file.c
@@ -57,7 +58,7 @@ else()
 endif()
 
 if(JPEG_FOUND)
-  list(APPEND APP_SRCS src/out_http.c)
+  list(APPEND APP_SRCS src/out_http.c src/h264_enc.c)
   list(APPEND APP_DEFS HAVE_JPEG=1)
 else()
   message(WARNING "libjpeg not found: web output disabled (apt install libjpeg62-turbo-dev)")
@@ -81,6 +82,12 @@ enable_testing()
 add_executable(test_pipeline test/test_pipeline.c)
 target_link_libraries(test_pipeline PRIVATE c5core)
 add_test(NAME pipeline COMMAND test_pipeline)
+
+# H.264 muxer, and the V4L2 encoder against a fake device
+add_executable(test_h264 test/test_h264.c src/h264_enc.c)
+target_link_libraries(test_h264 PRIVATE c5core)
+target_link_options(test_h264 PRIVATE -Wl,--wrap=open -Wl,--wrap=ioctl)
+add_test(NAME h264 COMMAND test_h264)
 
 if(DRM_FOUND)
   # out_drm.c against a fake libdrm
