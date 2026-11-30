@@ -34,15 +34,7 @@ plus a full vsync, which scraps rarely give, so the picture froze (partial field
 - `test_pipeline fly`: scraps 50/20/10 % (fields keep coming, rows in place ~ the signal share, no false re-syncs), 2 s outage,
   VTX restart with a new line phase and with a new field phase, NTSC lost and back as PAL (synth `synth_std_at`: the
   flywheel sees the new line period and relocks). `test_pipeline bench [case] [nofly]` has scraps cases.
-- Not tested: live on the Pi.
-
-### Flywheel: status (2026-11-28)
-
-Done on the PC and tested, not committed yet. Still to do:
-1. Commit (when the user asks).
-2. On the Pi (only when the user says the VRX is free): deploy, record a weak-signal capture
-   (`sudo systemctl stop c5div; sudo c5div record --seconds 20 -O weak.raw`), replay with and without `--no-flywheel`, watch
-   live on AV next to the goggles, check CPU with `-v`.
+- Tested live (2026-11-28): tinywhoops in RF-congested places, the feed keeps running instead of freezing.
 
 ## H.264 web viewer (2026-11-30)
 
