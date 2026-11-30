@@ -44,6 +44,19 @@ Done on the PC and tested, not committed yet. Still to do:
    (`sudo systemctl stop c5div; sudo c5div record --seconds 20 -O weak.raw`), replay with and without `--no-flywheel`, watch
    live on AV next to the goggles, check CPU with `-v`.
 
+## H.264 web viewer (2026-11-30)
+
+`src/h264.c` (Annex-B, access units, fragmented MP4), `src/h264_enc.c` (V4L2 M2M encoder, ffmpeg child for PCs),
+`src/out_http.c` (`/stream.mp4`, `/stream.h264`, viewer page). The page uses Media Source Extensions; WebCodecs would
+need HTTPS, which the AP does not have. MJPEG stays as the fallback.
+
+- PC: plays in Chrome with `--h264 ffmpeg`, about 2 frames of buffer; MJPEG fallback with `--h264 off` and `/?mjpeg`.
+  `test_h264`: muxer checked with ffprobe/ffmpeg, encoder against a fake bcm2835-codec (padded lines, headers in a
+  buffer of their own, key frames on request).
+- Still to do, on the Pi (only when the VRX is free): deploy; check that `/dev/video11` is found (log line
+  `h264: /dev/video11 ...`), the picture on a phone and a laptop, the latency next to MJPEG (toggle button), CPU
+  with `-v` (`h264` thread), and the bit rate (`--h264-kbps`; noise and flywheel snow cost the most).
+
 ## Findings
 
 - **The streaks were ours.** The quasi-periodic coloured streaks in the live picture came from sampling on changing bits each time

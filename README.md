@@ -18,7 +18,7 @@ over a Wi-Fi access point** that phones and laptops can view.
                   Pi Zero 2W
    capture ring ─► A: code clock + sync ─┐
                 └► B: code clock + sync ─┴─► fusion ─► decoder ─► bob deinterlace + OSD ─┬─► HDMI (KMS, YUV plane)
-                                          (composite)                                    └─► MJPEG web viewer (Wi-Fi AP)
+                                          (composite)                                    └─► web viewer, H.264 or MJPEG (Wi-Fi AP)
 ```
 
 ## Credit: C5VRX
@@ -131,10 +131,15 @@ sudo c5div record --seconds 5 -O cap.raw   # raw capture, replay with -s file:ca
   running. See [docs/WIRING.md](docs/WIRING.md#output-jumpers).
 - **Channel display:** the master receiver tells the other one and the Pi which channel it is
   on; the web viewer shows it. See [docs/WIRING.md](docs/WIRING.md#channel-link).
-- **Web** (`-o web`, ports 80 and 8080): `/` is a fullscreen viewer with receiver status,
-  `/stream.mjpg` is plain MJPEG (also works in VLC/ffplay),
-  `/snapshot.jpg`, and `/status.json`. Encoding only runs while someone
-  watches, and slow clients skip frames instead of building latency.
+- **Web** (`-o web`, ports 80 and 8080): `/` is a fullscreen viewer with receiver status.
+  It plays H.264 from the Pi's hardware encoder (bcm2835-codec, about 3 Mbit/s instead of
+  10+ for MJPEG) through Media Source Extensions, and falls back to MJPEG when the browser
+  or the Pi cannot do H.264 (older iPhones: iOS 17.1 or newer has it). The button at the top
+  switches between the two; `/?mjpeg` opens MJPEG directly. Streams: `/stream.mp4`
+  (fragmented MP4), `/stream.h264` (raw, for `ffplay`/VLC), `/stream.mjpg`, plus
+  `/snapshot.jpg` and `/status.json`. Encoding only runs while someone watches. A client
+  that falls behind skips ahead (MJPEG: frames, H.264: to the next key frame) instead of
+  building latency.
 - **Y4M** (`-o y4m:PATH`) for testing.
 
 ### Useful options
@@ -144,6 +149,9 @@ sudo c5div record --seconds 5 -O cap.raw   # raw capture, replay with -s file:ca
 --div fuse|auto|select|blend|a|b    diversity mode (default fuse)
 --no-reclock            skip code clock recovery
 --no-flywheel           stop decoding when the sync is lost (freezes on the last picture)
+--h264 auto|hw|ffmpeg|off   web viewer H.264 (auto: the hardware encoder if present, else MJPEG;
+                        ffmpeg: libx264 child process, for trying the viewer on a PC)
+--h264-kbps N           H.264 bit rate (default 3000)
 --std pal|ntsc          skip auto-detection
 --deint weave           full vertical resolution, combing on motion (default bob = 50/60 fps)
 --hq                    20-tap sinc resampler (more CPU)
@@ -184,12 +192,14 @@ Not tested yet, or only in simulation:
 - **HDMI:** no display on a real monitor yet; the code is tested against a fake libdrm
   (`test_outputs`).
 - **Switching between HDMI and AV while running** (AV jumper) without a reboot.
+- **H.264 web viewer:** tested on a PC (libx264 through `--h264 ffmpeg`, Chrome) and against a
+  fake V4L2 encoder; not yet with the Pi's hardware encoder.
 
 ## Roadmap
 
 1. HDMI on a real display.
 2. A 2-D comb filter to reduce the remaining cross-colour/cross-luminance.
-3. Hardware H.264 (bcm2835 V4L2 M2M) for lower Wi-Fi bandwidth, plus an RTP/UDP output.
+3. H.264 web viewer on the Pi's hardware encoder: test it on the Pi (code done). Then an RTP/UDP output.
 
 The firmware is a git submodule ([fork of C5VRX](https://github.com/r-u-t-r-A/C5VRX),
 branch `c5div-lite`): `git submodule update --init` fetches it. The Pi does not need it.
