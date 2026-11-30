@@ -231,6 +231,9 @@ static void usage(void)
 "      --hdmi-mode M       auto | WxH@HZ                                     (default auto)\n"
 "      --stretch           fill the screen (default keeps 4:3)\n"
 "      --web-port N        (default 80 and 8080)   --web-fps N (30)   --jpeg-quality N (70)\n"
+"      --h264 auto|hw|ffmpeg|off   web viewer H.264: auto = the hardware encoder if there is one\n"
+"                          (Pi: bcm2835-codec), ffmpeg = libx264 child process (PC); else MJPEG\n"
+"      --h264-kbps N       H.264 bit rate                                     (default 3000)\n"
 "      --deint bob|weave   (default bob: 50/60 fps, lowest latency)\n"
 "      --no-osd            hide the receiver signal bars\n"
 "\n"
@@ -289,7 +292,8 @@ int main(int argc, char **argv)
 
     const char *src_spec = "smi", *outputs = "hdmi,web", *rec_path = NULL, *hdmi_mode = "auto";
     bool rx_b = true, fast = false, osd = true, stretch = false;
-    int web_port = 0, web_fps = 30, jpeg_q = 70;
+    int web_port = 0, web_fps = 30, jpeg_q = 70, h264_kbps = 3000;
+    h264_kind_t h264 = H264_AUTO;
     deint_t deint = DEINT_BOB;
     bool div_given = false;
     video_std_t av_std = STD_UNKNOWN;
@@ -307,7 +311,7 @@ int main(int argc, char **argv)
     enum {
         O_RX = 256, O_FS, O_SMI_TIMING, O_SMI_SWAP, O_BLOCK, O_SECONDS, O_FAST, O_HDMI_MODE, O_STRETCH,
         O_WEB_PORT, O_WEB_FPS, O_JPEG_Q, O_DEINT, O_NO_OSD, O_STD, O_DIV, O_HYST, O_BLEND_DB, O_MONO, O_SAT,
-        O_DMA_CHAN, O_DMA_FORCE, O_WORKERS, O_CONTRAST, O_BRIGHT, O_HSHIFT, O_VOFF, O_NO_MEDIAN, O_HQ, O_NO_CAVG, O_SN, O_SC, O_SF, O_SG, O_SFV, O_SDL, O_RECLK, O_NOFLY, O_SPPM, O_AVSTD, O_AVPROG, O_JSIM, O_CHAN,
+        O_DMA_CHAN, O_DMA_FORCE, O_WORKERS, O_CONTRAST, O_BRIGHT, O_HSHIFT, O_VOFF, O_NO_MEDIAN, O_HQ, O_NO_CAVG, O_SN, O_SC, O_SF, O_SG, O_SFV, O_SDL, O_RECLK, O_NOFLY, O_SPPM, O_AVSTD, O_AVPROG, O_JSIM, O_CHAN, O_H264, O_H264_KBPS,
     };
     static const struct option opts[] = {
         {"source", required_argument, 0, 's'}, {"output", required_argument, 0, 'o'},
@@ -318,6 +322,7 @@ int main(int argc, char **argv)
         {"fast", no_argument, 0, O_FAST}, {"hdmi-mode", required_argument, 0, O_HDMI_MODE},
         {"stretch", no_argument, 0, O_STRETCH}, {"web-port", required_argument, 0, O_WEB_PORT},
         {"web-fps", required_argument, 0, O_WEB_FPS}, {"jpeg-quality", required_argument, 0, O_JPEG_Q},
+        {"h264", required_argument, 0, O_H264}, {"h264-kbps", required_argument, 0, O_H264_KBPS},
         {"deint", required_argument, 0, O_DEINT}, {"no-osd", no_argument, 0, O_NO_OSD},
         {"std", required_argument, 0, O_STD}, {"div", required_argument, 0, O_DIV},
         {"hyst", required_argument, 0, O_HYST}, {"blend-db", required_argument, 0, O_BLEND_DB},
@@ -362,6 +367,14 @@ int main(int argc, char **argv)
         case O_WEB_PORT: web_port = atoi(optarg); break;
         case O_WEB_FPS: web_fps = atoi(optarg); break;
         case O_JPEG_Q: jpeg_q = atoi(optarg); break;
+        case O_H264:
+            if (!strcmp(optarg, "auto")) h264 = H264_AUTO;
+            else if (!strcmp(optarg, "hw") || !strcmp(optarg, "v4l2")) h264 = H264_V4L2;
+            else if (!strcmp(optarg, "ffmpeg")) h264 = H264_FFMPEG;
+            else if (!strcmp(optarg, "off")) h264 = H264_OFF;
+            else { usage(); return 2; }
+            break;
+        case O_H264_KBPS: h264_kbps = atoi(optarg); break;
         case O_DEINT: deint = !strcmp(optarg, "weave") ? DEINT_WEAVE : DEINT_BOB; break;
         case O_NO_OSD: osd = false; break;
         case O_STD:
@@ -477,7 +490,8 @@ int main(int argc, char **argv)
     outputs_t out = {.pub = &pub};
     out.dc = (drm_cfg_t){.mode = hdmi_mode, .stretch = stretch, .av_std = av_std, .av_progressive = av_prog};
 #ifdef HAVE_JPEG
-    out.hc = (http_cfg_t){.port = web_port, .fps = web_fps, .quality = jpeg_q, .status = status_json, .status_ctx = &app};
+    out.hc = (http_cfg_t){.port = web_port, .fps = web_fps, .quality = jpeg_q, .h264 = h264,
+                          .h264_kbps = h264_kbps, .status = status_json, .status_ctx = &app};
 #endif
     bool want_hdmi = false, want_av = false, want_web = false, use_jumpers = false;
     char *olist = strdup(outputs);

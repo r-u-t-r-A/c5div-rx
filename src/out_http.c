@@ -1,15 +1,26 @@
 /* Web viewer for phones/laptops on the Pi's Wi-Fi AP.
  *
- *   /             viewer page (fullscreen video + receiver status)
+ *   /             viewer page (fullscreen video + receiver status): H.264
+ *                 through Media Source Extensions where the browser has it,
+ *                 else MJPEG (`/?mjpeg` forces MJPEG)
+ *   /stream.mp4   live H.264 as fragmented MP4 (one fragment per picture)
+ *   /stream.h264  live H.264 Annex-B (ffplay, VLC)
  *   /stream.mjpg  multipart MJPEG (works in any browser, VLC, ffplay)
  *   /snapshot.jpg single frame
  *   /status.json  receiver/diversity status
  *
- * One encoder thread compresses the newest frame (libjpeg, raw YUV 4:2:0
- * input, no colour conversion) at most `fps` times per second, only while
- * someone is watching. Clients always get the newest JPEG; a client whose
- * socket still holds an unsent frame skips frames instead of building
+ * MJPEG: one encoder thread compresses the newest frame (libjpeg, raw YUV
+ * 4:2:0 input, no colour conversion) at most `fps` times per second, only
+ * while someone is watching. Clients always get the newest JPEG; a client
+ * whose socket still holds an unsent frame skips frames instead of building
  * latency.
+ *
+ * H.264: one encoder (the Pi's hardware encoder, see h264_enc.h) runs while
+ * someone watches; pictures go to a short ring that every client reads from.
+ * A new client asks for a key frame and starts there. A client that falls
+ * behind skips to the next key frame (and asks for one) instead of building
+ * latency. When the picture size changes (PAL/NTSC), MP4 clients are
+ * disconnected and the page reconnects with a new init segment.
  */
 #include <errno.h>
 #include <netinet/in.h>
@@ -30,7 +41,18 @@
 #include <jpeglib.h>
 
 #include "common.h"
+#include "h264.h"
+#include "h264_enc.h"
 #include "outputs.h"
+
+#define AU_RING 32
+
+typedef struct {
+    bytes_t data;           /* Annex-B */
+    bool key;
+    uint64_t dts;
+    uint32_t dur;
+} au_slot_t;
 
 struct out_http {
     http_cfg_t cfg;
@@ -47,6 +69,24 @@ struct out_http {
     atomic_int waiters;
     atomic_int clients;
     frame_t fr;
+
+    /* H.264 */
+    h264_kind_t h264;       /* H264_OFF, H264_V4L2 or H264_FFMPEG */
+    pthread_t th_h264;
+    atomic_int h264_streamers;
+    atomic_bool key_req;
+    pthread_mutex_t hmu;
+    pthread_cond_t hcv;
+    au_slot_t ring[AU_RING];
+    uint64_t au_seq;        /* newest picture in the ring, 0 = none */
+    uint32_t gen;           /* bumped with new parameter sets (0 = none yet) */
+    bytes_t init;           /* fMP4 init segment for gen */
+    char codec[24];
+    uint8_t sps[64], pps[64];
+    size_t sps_len, pps_len;
+    double t0;
+    uint64_t last_dts;
+    frame_t hfr;
 };
 
 static const char k_page[] =
@@ -54,23 +94,54 @@ static const char k_page[] =
     "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
     "<title>C5 diversity VRX</title><style>"
     "html,body{margin:0;height:100%;background:#000;color:#ddd;font:14px system-ui,sans-serif}"
-    "#v{width:100%;height:100%;object-fit:contain;display:block}"
+    "#v,#h{width:100%;height:100%;object-fit:contain;display:block}"
     "#s{position:fixed;left:8px;top:8px;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:6px;"
     "white-space:pre;font-variant-numeric:tabular-nums}"
-    "#fs{position:fixed;right:8px;top:8px;background:rgba(0,0,0,.55);color:#ddd;border:1px solid #555;"
-    "border-radius:6px;padding:6px 10px}"
+    "#b{position:fixed;right:8px;top:8px;display:flex;gap:6px}"
+    "#b button{background:rgba(0,0,0,.55);color:#ddd;border:1px solid #555;border-radius:6px;padding:6px 10px}"
     "</style></head><body>"
-    "<img id=v src=\"/stream.mjpg\" alt=\"video\"><div id=s>connecting...</div>"
-    "<button id=fs>fullscreen</button><script>"
-    "const s=document.getElementById('s'),v=document.getElementById('v');"
-    "document.getElementById('fs').onclick=()=>{const e=document.documentElement;"
+    "<video id=h muted autoplay playsinline style=\"display:none\"></video>"
+    "<img id=v alt=\"video\" style=\"display:none\"><div id=s>connecting...</div>"
+    "<div id=b><button id=sw></button><button id=fs>fullscreen</button></div><script>"
+    "const $=i=>document.getElementById(i),s=$('s'),v=$('v'),h=$('h'),sw=$('sw');"
+    "const MS=window.ManagedMediaSource||window.MediaSource,want=!location.search.includes('mjpeg');"
+    "let codec='',lag=-1;"
+    "sw.textContent=want?'MJPEG':'H.264';sw.onclick=()=>{location.search=want?'?mjpeg':''};"
+    "$('fs').onclick=()=>{const e=document.documentElement;"
     "(e.requestFullscreen||e.webkitRequestFullscreen||(()=>{})).call(e)};"
-    "v.onerror=()=>setTimeout(()=>{v.src='/stream.mjpg?'+Date.now()},1000);"
+    "const sleep=t=>new Promise(r=>setTimeout(r,t));"
+    "function mjpeg(){codec='MJPEG';h.style.display='none';v.style.display='block';v.src='/stream.mjpg?'+Date.now()}"
+    "v.onerror=()=>{if(codec=='MJPEG')setTimeout(()=>{v.src='/stream.mjpg?'+Date.now()},1000)};"
+    /* keep playing close to the newest picture */
+    "function edge(sb){const b=h.buffered;if(!b.length)return;"
+    "const st=b.start(b.length-1),end=b.end(b.length-1);"
+    "if(h.currentTime<st||end-h.currentTime>0.5)h.currentTime=Math.max(st,end-0.04);"
+    "lag=end-h.currentTime;h.playbackRate=lag>0.15?1.15:1;"
+    "if(h.paused)h.play().catch(()=>{});"
+    "if(!sb.updating&&h.currentTime-b.start(0)>30)sb.remove(0,h.currentTime-10)}"
+    /* 'ok': played until the stream ended, 'no': not available, 'err': no connection */
+    "async function h264(){const ac=new AbortController();let r;"
+    "try{r=await fetch('/stream.mp4',{cache:'no-store',signal:ac.signal})}catch(e){return 'err'}"
+    "const c=r.headers.get('X-Codec'),mime='video/mp4; codecs=\"'+c+'\"';"
+    "if(!r.ok||!c||!MS.isTypeSupported(mime)){ac.abort();return 'no'}"
+    "const ms=new MS(),url=URL.createObjectURL(ms);h.disableRemotePlayback=true;h.src=url;"
+    "await new Promise(x=>ms.addEventListener('sourceopen',x,{once:true}));"
+    "const sb=ms.addSourceBuffer(mime),q=[];"
+    "const pump=()=>{if(sb.updating||!q.length||ms.readyState!='open')return;"
+    "try{sb.appendBuffer(q.shift())}catch(e){ac.abort()}};"
+    "sb.addEventListener('updateend',()=>{edge(sb);pump()});"
+    "codec='H.264';v.style.display='none';v.removeAttribute('src');h.style.display='block';"
+    "const rd=r.body.getReader();let wd;"
+    "try{for(;;){clearTimeout(wd);wd=setTimeout(()=>ac.abort(),3000);"
+    "const x=await rd.read();if(x.done)break;q.push(x.value);pump()}}catch(e){}"
+    "clearTimeout(wd);lag=-1;URL.revokeObjectURL(url);return 'ok'}"
+    "(async()=>{if(want&&MS){let ok=false;for(;;){const r=await h264();"
+    "if(r=='no'||(r=='err'&&!ok))break;ok=true;await sleep(r=='ok'?200:1000)}}mjpeg()})();"
     "async function poll(){try{const r=await fetch('/status.json',{cache:'no-store'});const j=await r.json();"
     "const st=x=>x.locked?(x.std?x.std+' ':'')+x.snr_db.toFixed(1)+' dB':x.fly?'flywheel (no sync)':'no lock';"
     "s.textContent=('channel' in j?'Channel: '+(j.channel||'--')+'\\n':'')+j.rx.map(x=>'RX '+x.name+': '+st(x)"
     "+'  use '+Math.round(x.use*100)+'%').join('\\n')+'\\n'+(j.fused?'Fused: '+st(j.fused)+'\\n':'')"
-    "+j.fps.toFixed(1)+' fps  '+j.mode;"
+    "+j.fps.toFixed(1)+' fps  '+j.mode+'  '+codec+(lag>=0?' +'+Math.round(lag*1000)+' ms':'');"
     "}catch(e){s.textContent='status unavailable'}setTimeout(poll,500)}poll();"
     "</script></body></html>";
 
@@ -194,6 +265,221 @@ static bool next_jpeg(out_http_t *o, uint64_t *seq, uint8_t **buf, size_t *cap, 
     return ok;
 }
 
+/* ------------------------------------------------------------ H.264 */
+
+/* Encoder output (encoder thread, or the ffmpeg reader). */
+static void h264_on_au(void *ctx, const h264_out_t *a)
+{
+    out_http_t *o = ctx;
+    pthread_mutex_lock(&o->hmu);
+    if (a->sps_len && a->pps_len && a->sps_len <= sizeof(o->sps) && a->pps_len <= sizeof(o->pps) &&
+        (a->sps_len != o->sps_len || a->pps_len != o->pps_len || memcmp(a->sps, o->sps, a->sps_len) ||
+         memcmp(a->pps, o->pps, a->pps_len))) {
+        bytes_t init = {0};
+        if (fmp4_init_segment(&init, a->sps, a->sps_len, a->pps, a->pps_len)) {
+            bytes_free(&o->init);
+            o->init = init;
+            memcpy(o->sps, a->sps, a->sps_len);
+            memcpy(o->pps, a->pps, a->pps_len);
+            o->sps_len = a->sps_len;
+            o->pps_len = a->pps_len;
+            h264_codec_string(a->sps, a->sps_len, o->codec, sizeof(o->codec));
+            o->gen++;
+            h264_sps_info_t si;
+            h264_parse_sps(a->sps, a->sps_len, &si);
+            LOGD("h264: %dx%d %s", si.width, si.height, o->codec);
+        } else {
+            bytes_free(&init);
+            LOGW("h264: encoder SPS not understood");
+        }
+    }
+    if (o->gen) {
+        double t = a->t - o->t0;
+        uint64_t dts = t > 0 ? (uint64_t)llround(t * FMP4_TIMESCALE) : 0;
+        if (o->au_seq && dts <= o->last_dts)
+            dts = o->last_dts + 1;
+        /* the next picture's time is not known yet: assume the last interval */
+        uint32_t dur = (uint32_t)(FMP4_TIMESCALE / o->cfg.fps);
+        if (o->au_seq && dts - o->last_dts < FMP4_TIMESCALE / 2)
+            dur = (uint32_t)(dts - o->last_dts);
+        au_slot_t *sl = &o->ring[(o->au_seq + 1) % AU_RING];
+        sl->data.n = 0;
+        if (bytes_put(&sl->data, a->au, a->n)) {
+            sl->key = a->key;
+            sl->dts = dts;
+            sl->dur = dur;
+            o->last_dts = dts;
+            o->au_seq++;
+            pthread_cond_broadcast(&o->hcv);
+        }
+    }
+    pthread_mutex_unlock(&o->hmu);
+}
+
+static void *h264_thread(void *arg)
+{
+    out_http_t *o = arg;
+    thread_begin("h264");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 5);
+    h264enc_t *enc = NULL;
+    uint64_t fseq = 0;
+    double last = 0, busy_at = 0, retry_at = 0;
+    while (atomic_load(&o->run)) {
+        double now = now_s();
+        if (atomic_load(&o->h264_streamers) == 0) {
+            if (enc && now - busy_at > 5) {     /* nobody watching: free the encoder */
+                h264enc_close(enc);
+                enc = NULL;
+            }
+            usleep(20000);
+            continue;
+        }
+        busy_at = now;
+        if (!frame_pub_get(o->pub, &o->hfr, &fseq, 200))
+            continue;
+        now = now_s();
+        if (now - last < 1.0 / o->cfg.fps - 0.002)
+            continue;
+        last = now;
+        if (enc && h264enc_encode(enc, &o->hfr, o->hfr.t_wall > 0 ? o->hfr.t_wall : now,
+                                  atomic_exchange(&o->key_req, false)) == 0)
+            continue;
+        /* no encoder yet, a new picture size, or it failed: (re)open */
+        h264enc_close(enc);
+        enc = NULL;
+        if (now < retry_at)
+            continue;
+        const h264enc_cfg_t c = {.kind = o->h264, .width = o->hfr.w, .height = o->hfr.h, .fps = o->cfg.fps,
+                                 .kbps = o->cfg.h264_kbps, .gop = o->cfg.fps, .on_au = h264_on_au, .ctx = o};
+        enc = h264enc_open(&c);
+        if (!enc) {
+            retry_at = now + 5;
+            continue;
+        }
+        atomic_store(&o->key_req, false);   /* the first picture is a key frame */
+        if (h264enc_encode(enc, &o->hfr, o->hfr.t_wall > 0 ? o->hfr.t_wall : now, false)) {
+            h264enc_close(enc);
+            enc = NULL;
+            retry_at = now + 5;
+        }
+    }
+    h264enc_close(enc);
+    return NULL;
+}
+
+static bool hwait(out_http_t *o, double secs)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const long ns = (long)(secs * 1e9) + ts.tv_nsec;
+    ts.tv_sec += ns / 1000000000L;
+    ts.tv_nsec = ns % 1000000000L;
+    return pthread_cond_timedwait(&o->hcv, &o->hmu, &ts) != ETIMEDOUT;
+}
+
+static bool send_response(int fd, const char *status, const char *type, const void *body, size_t len);
+static bool send_all(int fd, const void *p, size_t n);
+
+/* /stream.mp4 (fMP4) and /stream.h264 (Annex-B). */
+static void serve_h264(out_http_t *o, int fd, bool mp4)
+{
+    if (o->h264 == H264_OFF) {
+        send_response(fd, "503 Service Unavailable", "text/plain", "H.264 not available\n", 20);
+        return;
+    }
+    atomic_fetch_add(&o->h264_streamers, 1);
+    atomic_store(&o->key_req, true);
+    bytes_t init = {0}, au = {0}, frag = {0};
+    uint8_t ps[2 * (4 + 64)];
+    size_t ps_len = 0;
+    char codec[24] = "";
+
+    /* wait for the encoder's parameter sets */
+    pthread_mutex_lock(&o->hmu);
+    const double until = now_s() + 4;
+    while (atomic_load(&o->run) && o->gen == 0 && now_s() < until)
+        hwait(o, 0.2);
+    const uint32_t gen = o->gen;
+    uint64_t seq = o->au_seq;
+    if (gen) {
+        bytes_put(&init, o->init.p, o->init.n);
+        snprintf(codec, sizeof(codec), "%s", o->codec);
+        static const uint8_t sc[4] = {0, 0, 0, 1};
+        memcpy(ps, sc, 4);
+        memcpy(ps + 4, o->sps, o->sps_len);
+        memcpy(ps + 4 + o->sps_len, sc, 4);
+        memcpy(ps + 8 + o->sps_len, o->pps, o->pps_len);
+        ps_len = 8 + o->sps_len + o->pps_len;
+    }
+    pthread_mutex_unlock(&o->hmu);
+    if (!gen) {
+        send_response(fd, "503 Service Unavailable", "text/plain", "H.264 encoder not running\n", 26);
+        goto out;
+    }
+
+    char hdr[256];
+    const int hn = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.0 200 OK\r\nContent-Type: %s\r\nX-Codec: %s\r\nCache-Control: no-store\r\n"
+                            "Connection: close\r\n\r\n",
+                            mp4 ? "video/mp4" : "video/h264", codec);
+    if (!send_all(fd, hdr, (size_t)hn) || (mp4 && !send_all(fd, init.p, init.n)))
+        goto out;
+
+    /* A client with more than ~0.5 s of video unsent skips to the next key frame. Not less: a key frame
+     * alone can be 100 KB, and every skip asks for another one. */
+    const size_t half_s = (size_t)o->cfg.h264_kbps * 1000 / 8 / 2;
+    const size_t max_queued = half_s > 131072 ? half_s : 131072;
+    bool need_key = true;
+    uint32_t fno = 1;
+    while (atomic_load(&o->run)) {
+        pthread_mutex_lock(&o->hmu);
+        if (o->au_seq == seq)
+            hwait(o, 2);
+        if (o->gen != gen) {            /* new picture size: the page reconnects */
+            pthread_mutex_unlock(&o->hmu);
+            break;
+        }
+        if (o->au_seq == seq) {
+            pthread_mutex_unlock(&o->hmu);
+            continue;
+        }
+        if (o->au_seq - seq >= AU_RING) {
+            seq = o->au_seq - 1;
+            need_key = true;
+        }
+        seq++;
+        const au_slot_t *sl = &o->ring[seq % AU_RING];
+        au.n = 0;
+        bytes_put(&au, sl->data.p, sl->data.n);
+        const bool key = sl->key;
+        const uint64_t dts = sl->dts;
+        const uint32_t dur = sl->dur;
+        pthread_mutex_unlock(&o->hmu);
+
+        if (need_key && !key)
+            continue;
+        int queued = 0;
+        if (ioctl(fd, SIOCOUTQ, &queued) == 0 && (size_t)queued > max_queued) {
+            need_key = true;
+            atomic_store(&o->key_req, true);
+            continue;
+        }
+        need_key = false;
+        bool ok;
+        if (mp4)
+            ok = fmp4_fragment(&frag, fno++, dts, dur, key, au.p, au.n) ? send_all(fd, frag.p, frag.n) : true;
+        else
+            ok = (!key || send_all(fd, ps, ps_len)) && send_all(fd, au.p, au.n);
+        if (!ok)
+            break;
+    }
+out:
+    bytes_free(&init);
+    bytes_free(&au);
+    bytes_free(&frag);
+    atomic_fetch_sub(&o->h264_streamers, 1);
+}
+
 /* ------------------------------------------------------------ HTTP */
 
 static bool send_all(int fd, const void *p, size_t n)
@@ -285,6 +571,8 @@ static void *client_thread(void *arg)
             *q = 0;
         if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
             send_response(fd, "200 OK", "text/html; charset=utf-8", k_page, sizeof(k_page) - 1);
+        } else if (strcmp(path, "/stream.mp4") == 0 || strcmp(path, "/stream.h264") == 0) {
+            serve_h264(o, fd, path[8] == 'm');
         } else if (strcmp(path, "/stream.mjpg") == 0) {
             serve_stream(o, fd);
         } else if (strcmp(path, "/snapshot.jpg") == 0) {
@@ -380,11 +668,27 @@ out_http_t *out_http_start(const http_cfg_t *cfg, frame_pub_t *pub)
         o->cfg.fps = 30;
     if (o->cfg.quality <= 0)
         o->cfg.quality = 70;
+    if (o->cfg.h264_kbps <= 0)
+        o->cfg.h264_kbps = 3000;
     o->pub = pub;
     pthread_mutex_init(&o->mu, NULL);
     pthread_cond_init(&o->cv, NULL);
-    if (frame_alloc(&o->fr))
+    pthread_mutex_init(&o->hmu, NULL);
+    pthread_cond_init(&o->hcv, NULL);
+    o->t0 = now_s();
+    if (frame_alloc(&o->fr) || frame_alloc(&o->hfr))
         goto fail;
+    o->h264 = cfg->h264;
+    if (o->h264 == H264_AUTO || o->h264 == H264_V4L2) {
+        char dev[32];
+        if (h264enc_find_v4l2(dev, sizeof(dev))) {
+            o->h264 = H264_V4L2;
+        } else {
+            if (o->h264 == H264_V4L2)
+                LOGW("web: no V4L2 H.264 encoder found: MJPEG only");
+            o->h264 = H264_OFF;
+        }
+    }
 
     /* port 0: the plain address and the familiar :8080, whichever can be had */
     const int ports[2] = {cfg->port ? cfg->port : 80, cfg->port ? 0 : 8080};
@@ -409,12 +713,19 @@ out_http_t *out_http_start(const http_cfg_t *cfg, frame_pub_t *pub)
     }
     atomic_store(&o->run, true);
     pthread_create(&o->th_enc, NULL, enc_thread, o);
+    if (o->h264 != H264_OFF)
+        pthread_create(&o->th_h264, NULL, h264_thread, o);
     pthread_create(&o->th_accept, NULL, accept_thread, o);
-    LOGI("web output: http://<this-host>/ on port %s  (MJPEG %d fps max, quality %d)", list, o->cfg.fps,
-         o->cfg.quality);
+    if (o->h264 != H264_OFF)
+        LOGI("web output: http://<this-host>/ on port %s  (H.264 %s %d kbit/s and MJPEG quality %d, %d fps max)",
+             list, o->h264 == H264_V4L2 ? "hardware" : "ffmpeg", o->cfg.h264_kbps, o->cfg.quality, o->cfg.fps);
+    else
+        LOGI("web output: http://<this-host>/ on port %s  (MJPEG %d fps max, quality %d)", list, o->cfg.fps,
+             o->cfg.quality);
     return o;
 fail:
     frame_release(&o->fr);
+    frame_release(&o->hfr);
     free(o);
     return NULL;
 }
@@ -427,8 +738,13 @@ void out_http_stop(out_http_t *o)
     pthread_mutex_lock(&o->mu);
     pthread_cond_broadcast(&o->cv);
     pthread_mutex_unlock(&o->mu);
+    pthread_mutex_lock(&o->hmu);
+    pthread_cond_broadcast(&o->hcv);
+    pthread_mutex_unlock(&o->hmu);
     pthread_join(o->th_accept, NULL);
     pthread_join(o->th_enc, NULL);
+    if (o->h264 != H264_OFF)
+        pthread_join(o->th_h264, NULL);
     for (int i = 0; i < o->nlfd; i++)
         close(o->lfd[i]);
     /* Detached client threads notice run=false within ~2 s; give them a moment. */
@@ -437,6 +753,10 @@ void out_http_stop(out_http_t *o)
     if (atomic_load(&o->clients) == 0) {
         free(o->jpg);
         frame_release(&o->fr);
+        frame_release(&o->hfr);
+        for (int i = 0; i < AU_RING; i++)
+            bytes_free(&o->ring[i].data);
+        bytes_free(&o->init);
         free(o);
     }
 }
