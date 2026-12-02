@@ -1404,9 +1404,23 @@ static void classify(decoder_t *d, const pulse_t *p, bool matched)
 
 /* ------------------------------------------------------------ flywheel */
 
+/* Once the decoder has shown a picture (standard and levels known), it never
+ * stops: like an analog TV it runs on from the last timing and shows what
+ * arrives, snow included. The vertical timing does not have to be confirmed:
+ * if it is unknown, the field timing free-runs until a vsync is found. */
 static bool can_fly(const decoder_t *d)
 {
-    return d->cfg.flywheel && d->std_ok && d->lvl_ok && d->have_vs && d->vlock;
+    return d->cfg.flywheel && d->std_ok && d->lvl_ok;
+}
+
+/* The flywheel's next synthetic vsync, when one is due. */
+static void fly_vsync(decoder_t *d)
+{
+    if (!d->have_vs)
+        return;
+    const double lpf = d->lpf_meas > 0 ? d->lpf_meas : d->sp->lines_per_field;
+    if (d->cur_h > d->last_vs + (lpf + 4.5) * d->H)
+        on_vsync(d, d->last_vs + lpf * d->H, true);
 }
 
 static void fly_clear(decoder_t *d)
@@ -1426,6 +1440,10 @@ static void enter_fly(decoder_t *d)
         if (n <= 64)
             d->cur_h = d->trust_h + n * d->trust_H;
         d->H = d->trust_H;
+    }
+    if (!d->have_vs) {          /* field timing unknown: free-run from here */
+        d->last_vs = d->cur_h;
+        d->have_vs = true;
     }
     d->state = ST_FLY;
     d->fly_line = 0;
@@ -1508,9 +1526,24 @@ static bool fly_line(decoder_t *d)
             continue;
         double period;
         if (acq_push(d, p.fall, &period) && fabs(period / d->H - 1.0) > 0.003) {
-            /* Steady line syncs at another rate: another camera or standard. */
+            /* Steady line syncs at another rate: another camera or standard. Take them over like acquire()
+             * does, but keep the field timing running (snow, not a stop) until vsyncs re-acquire it. */
             LOGD("rx%c: new line period %.3f us", 'A' + d->id, period / spu);
-            lose_lock(d);
+            d->H = period;
+            d->cur_h = d->acq[ACQ_N - 1];
+            d->acq_n = 0;
+            d->state = ST_LOCK;
+            d->coast = 0;
+            d->cur_matched = true;
+            d->cur_width = p.rise - p.fall;
+            d->have_unmatched = false;
+            d->vlock = false;           /* the next real vsync counts wherever it is */
+            d->lpf_meas = 0;
+            d->have_trust = false;
+            d->good_run = 0;
+            atomic_store(&d->st.fly, false);
+            atomic_store(&d->st.locked, true);
+            atomic_fetch_add(&d->st.fly_resyncs, 1);
             return true;
         }
         const double err = p.fall - pred;
@@ -1566,11 +1599,7 @@ static void engine(decoder_t *d)
                 return;
             if (d->state == ST_ACQ)
                 continue;
-            if (d->have_vs && d->vlock) {
-                double lpf = d->lpf_meas > 0 ? d->lpf_meas : d->sp->lines_per_field;
-                if (d->cur_h > d->last_vs + (lpf + 4.5) * d->H)
-                    on_vsync(d, d->last_vs + lpf * d->H, true);
-            }
+            fly_vsync(d);
             continue;
         }
         const double spu = spu_of(d);
@@ -1639,11 +1668,8 @@ static void engine(decoder_t *d)
             d->trust_h = new_h;
         }
 
-        if (d->have_vs && d->vlock) {   /* flywheel only with confirmed vertical timing */
-            double lpf = d->lpf_meas > 0 ? d->lpf_meas : d->sp->lines_per_field;
-            if (d->cur_h > d->last_vs + (lpf + 4.5) * d->H)   /* just past the vsync window */
-                on_vsync(d, d->last_vs + lpf * d->H, true);
-        }
+        if (d->vlock || can_fly(d))     /* vertical flywheel: confirmed timing, or a decoder that never stops */
+            fly_vsync(d);
         if (d->coast > FLY_AFTER && can_fly(d)) {
             enter_fly(d);
         } else if (d->coast > 50) {
@@ -1809,8 +1835,22 @@ decoder_stats_t *decoder_stats(decoder_t *d) { return &d->st; }
 
 static void reset_stream(decoder_t *d, uint64_t start)
 {
-    if (d->state != ST_ACQ)
+    if (d->state != ST_ACQ && can_fly(d)) {
+        /* A gap in the input (capture or CPU): the timeline goes on, so does the timing. Skip the lines and
+         * fields that were not there. */
+        if (d->state == ST_LOCK)
+            enter_fly(d);
+        const double lines = ceil(((double)start - d->cur_h) / d->H);
+        if (lines > 0)
+            d->cur_h += lines * d->H;
+        const double lpf = d->lpf_meas > 0 ? d->lpf_meas : d->sp->lines_per_field;
+        const double fields = floor((d->cur_h - d->last_vs) / (lpf * d->H));
+        if (fields > 1)
+            d->last_vs += (fields - 1) * lpf * d->H;
+        fly_clear(d);
+    } else if (d->state != ST_ACQ) {
         lose_lock(d);
+    }
     d->base = start;
     d->len = 0;
     d->scan = start;

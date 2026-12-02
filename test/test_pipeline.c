@@ -494,6 +494,7 @@ static void test_flywheel(void)
     div_cfg_t vc;
     div_cfg_default(&vc);
     result_t r, off;
+    source_cfg_t sc;
     static const struct { const char *name; double burst, dip; } cases[] = {
         {"50 %", 0.004, 0.004}, {"20 %", 0.002, 0.008}, {"10 %", 0.0015, 0.0135},
     };
@@ -522,8 +523,28 @@ static void test_flywheel(void)
     frame_release(&r.cap.last);
     vc.mode = DIV_AUTO;
 
+    /* Live 2026-12-02: A lost its timing, B and the fused decoder flew; then the fused decoder gave up and
+     * stayed in acquisition (no fields: a frozen picture, later the blue screen) instead of snow. */
+    static const double delays[] = {3.3, -225.0};
+    for (int k = 0; k < 2; k++) {
+        printf("[flywheel: fused NTSC (delay %.1f us), A lost for good at 0.5 s, B in 20 %% scraps, B lost at 1.5 s]\n",
+               delays[k]);
+        vc.mode = DIV_FUSE;
+        sc = scraps_cfg(3.0, 0.002, 0.008);
+        sc.synth_delay_us = delays[k];
+        sc.synth_off_from[0] = 0.5;
+        sc.synth_off_to[0] = 99;
+        sc.synth_off_from[1] = 1.5;
+        sc.synth_off_to[1] = 99;
+        run("synth:ntsc", sc, vc, 2, &r);
+        CHECK(r.fields_out >= 170, "fields out %llu of ~180: snow until the end", (unsigned long long)r.fields_out);
+        CHECK(r.fused_losses == 0, "the fused decoder never gave up (lock losses %llu)", (unsigned long long)r.fused_losses);
+        frame_release(&r.cap.last);
+        vc.mode = DIV_AUTO;
+    }
+
     printf("[flywheel: no signal for 2 s, then back]\n");
-    source_cfg_t sc = fuse_cfg(3.0, 3.3);
+    sc = fuse_cfg(3.0, 3.3);
     sc.synth_off_from[0] = 0.5;
     sc.synth_off_to[0] = 2.5;
     run("synth:pal", sc, vc, 1, &r);
