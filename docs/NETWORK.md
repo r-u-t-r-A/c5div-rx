@@ -18,9 +18,16 @@ option B.
 
 Nothing changes on the Pi's network.
 
-1. Laptop: set the Pi's clock. The Zero 2W has no battery-backed clock, and a wrong date breaks HTTPS and apt:
+1. Laptop: set the Pi's clock. The Zero 2W has no battery-backed clock, and a wrong date breaks HTTPS and apt.
+   `-t` gives sudo a terminal for the password; the clock ends up a few seconds behind (the time it takes to type
+   it), which does not matter:
    ```
-   ssh user@$PI "sudo date -s @$(date +%s)"
+   ssh -t user@$PI "sudo date -s @$(date +%s)"
+   ```
+   To the second instead, on the Pi inside the session of step 2 (plain `http://`: HTTPS fails while the clock is
+   wrong):
+   ```
+   sudo date -s "$(curl -s -x socks5h://127.0.0.1:1080 -I http://google.com | sed -n 's/^[Dd]ate: //p')"
    ```
 2. Laptop: log in with a reverse SOCKS proxy and keep this session open. Inside it, the Pi reaches the internet
    through the laptop at `127.0.0.1:1080`:
