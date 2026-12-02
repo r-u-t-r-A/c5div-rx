@@ -226,6 +226,15 @@ void frame_pub_put_blank(frame_pub_t *p, video_std_t std, const osd_info_t *osd)
     pthread_mutex_unlock(&p->mu);
 }
 
+void frame_pub_repeat(frame_pub_t *p, const osd_info_t *osd)
+{
+    pthread_mutex_lock(&p->mu);
+    if (p->osd)
+        draw_osd(&p->fr, osd);
+    notify(p);
+    pthread_mutex_unlock(&p->mu);
+}
+
 void frame_pub_set_eof(frame_pub_t *p)
 {
     pthread_mutex_lock(&p->mu);

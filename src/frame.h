@@ -56,6 +56,8 @@ void frame_pub_destroy(frame_pub_t *p);
 void frame_pub_add_listener(frame_pub_t *p, frame_listener_fn fn, void *ctx);
 void frame_pub_put_field(frame_pub_t *p, const field_t *f, const osd_info_t *osd);
 void frame_pub_put_blank(frame_pub_t *p, video_std_t std, const osd_info_t *osd);
+/* The last frame again (newer seq and time; the OSD redrawn), for outputs that need a steady stream. */
+void frame_pub_repeat(frame_pub_t *p, const osd_info_t *osd);
 void frame_pub_set_eof(frame_pub_t *p);
 /* Wait for a frame newer than *seq and copy it. Returns false on timeout/EOF. */
 bool frame_pub_get(frame_pub_t *p, frame_t *dst, uint64_t *seq, int timeout_ms);

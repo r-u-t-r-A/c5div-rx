@@ -27,6 +27,9 @@ struct diversity {
     int sel;                /* current selection for select mode */
     double last_out_wall;
     video_std_t last_std;
+    bool shown;             /* a real field has been shown */
+    uint64_t prog_last;     /* decoder progress, to tell a stopped capture */
+    double prog_wall;
     div_stats_t st;
 };
 
@@ -292,13 +295,29 @@ static void *combiner_thread(void *arg)
                 ts.tv_nsec -= 1000000000L;
             }
             pthread_cond_timedwait(&dv->cv, &dv->mu, &ts);
-            /* No field for 0.3 s: the blue no-signal frame, repeated. Not only on a timeout: the decoders
-             * wake this thread every capture block, also when they find nothing. */
+            /* No field for 0.3 s (checked on every wake: the decoders wake this thread every capture block,
+             * also when they find nothing). The blue no-signal frame only before the first picture or when
+             * the capture has stopped; otherwise the last frame again, so the outputs keep going (the
+             * decoders' flywheel should never let this happen). Repeated at ~5 fps. */
             if (dv->cfg.realtime && now_s() - dv->last_out_wall > 0.3) {
+                uint64_t prog = 0;
+                for (int r = 0; r < 2; r++)
+                    if (dv->dec[r]) {
+                        const uint64_t pr = atomic_load(&decoder_stats(dv->dec[r])->progress);
+                        prog = pr > prog ? pr : prog;
+                    }
+                if (prog != dv->prog_last) {
+                    dv->prog_last = prog;
+                    dv->prog_wall = now_s();
+                }
+                const bool capturing = now_s() - dv->prog_wall < 0.5;
                 pthread_mutex_unlock(&dv->mu);
                 osd_info_t osd;
                 fill_osd(dv, &osd);
-                frame_pub_put_blank(dv->pub, dv->last_std ? dv->last_std : STD_PAL, &osd);
+                if (dv->shown && capturing)
+                    frame_pub_repeat(dv->pub, &osd);
+                else
+                    frame_pub_put_blank(dv->pub, dv->last_std ? dv->last_std : STD_PAL, &osd);
                 dv->last_out_wall = now_s() - 0.1;   /* repeat at ~5 fps */
                 pthread_mutex_lock(&dv->mu);
             }
@@ -319,6 +338,7 @@ static void *combiner_thread(void *arg)
         frame_pub_put_field(dv->pub, dv->out, &osd);
         dv->last_out_wall = now_s();
         dv->last_std = dv->out->std;
+        dv->shown = true;
 
         pthread_mutex_lock(&dv->mu);
         release_field(dv, fa);
