@@ -4,7 +4,7 @@
  *  - fragmented MP4 from a real libx264 stream, checked with ffprobe/ffmpeg
  *    (skipped when ffmpeg is not installed)
  *  - the V4L2 encoder (h264_enc.c) against a fake bcm2835-codec device:
- *    padded lines (bytesperline 736), headers in their own buffer, key frames
+ *    padded lines (bytesperline 768, as on a Zero 2W), headers in their own buffer, key frames
  *    on request */
 #include <errno.h>
 #include <fcntl.h>
@@ -246,7 +246,7 @@ static struct {
     int done_out[8], ndone_out;
     int done_cap[8], ndone_cap;
     unsigned cap_used[8];
-    bool force, started;
+    bool force, started, cbr;
     int bitrate, iperiod, repeat;
     int pictures, bad_pixels;
     bool streaming;
@@ -368,7 +368,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             fk.w = f->fmt.pix_mp.width;
             fk.h = f->fmt.pix_mp.height;
-            fk.bpl = (fk.w + 31) & ~31u;
+            fk.bpl = (fk.w + 63) & ~63u;     /* the Pi pads to 64: 720 -> 768 */
             fk.sizeimage = fk.bpl * ((fk.h + 15) & ~15u) * 3 / 2;
             f->fmt.pix_mp.plane_fmt[0].bytesperline = fk.bpl;
             f->fmt.pix_mp.plane_fmt[0].sizeimage = fk.sizeimage;
@@ -383,6 +383,8 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         struct v4l2_control *c = arg;
         if (c->id == V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)
             fk.force = true;
+        else if (c->id == V4L2_CID_MPEG_VIDEO_BITRATE_MODE)
+            fk.cbr = c->value == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
         else if (c->id == V4L2_CID_MPEG_VIDEO_BITRATE)
             fk.bitrate = c->value;
         else if (c->id == V4L2_CID_MPEG_VIDEO_H264_I_PERIOD)
@@ -440,6 +442,10 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         return 0;
     }
     case VIDIOC_STREAMON:
+        if (fk.cbr) {           /* the Pi: "Failed enabling i/p port, ret -3" */
+            errno = ESRCH;
+            return -1;
+        }
         fk.streaming = true;
         return 0;
     case VIDIOC_STREAMOFF:
@@ -494,7 +500,7 @@ static void test_v4l2(int w, int h)
     CHECK(e != NULL, "opened");
     if (!e)
         return;
-    CHECK(fk.bpl == 736 && fk.bitrate == 3000000 && fk.iperiod == 30 && fk.repeat == 1,
+    CHECK(fk.bpl == 768 && fk.bitrate == 3000000 && fk.iperiod == 30 && fk.repeat == 1,
           "bytesperline %u, bit rate %d, key every %d, repeated headers %d", fk.bpl, fk.bitrate, fk.iperiod, fk.repeat);
 
     frame_t f;

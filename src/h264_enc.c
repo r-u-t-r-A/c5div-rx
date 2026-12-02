@@ -219,8 +219,10 @@ static int v4l2_open(h264enc_t *e)
         return -1;
     }
     e->fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (e->fd < 0)
+    if (e->fd < 0) {
+        LOGE("h264: cannot open %s: %s", path, strerror(errno));
         return -1;
+    }
     const h264enc_cfg_t *c = &e->cfg;
 
     struct v4l2_format f;
@@ -269,7 +271,9 @@ static int v4l2_open(h264enc_t *e)
     sp.parm.output.timeperframe.denominator = (uint32_t)c->fps;
     xioctl(e->fd, VIDIOC_S_PARM, &sp);
 
-    set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, "bitrate_mode", false);
+    /* Variable bit rate: the Pi's encoder lists CBR, but with it STREAMON fails ("Failed enabling i/p port, ret -3",
+     * kernel 6.18, 2026-12). */
+    set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, "bitrate_mode", false);
     set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, c->kbps * 1000, "bitrate", true);
     set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, "profile", false);
     set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_0, "level", false);
@@ -284,14 +288,20 @@ static int v4l2_open(h264enc_t *e)
         return -1;
     }
     for (int i = 0; i < e->ncap; i++)
-        if (queue_cap(e, i))
+        if (queue_cap(e, i)) {
+            LOGE("h264: %s: queueing output buffers failed: %s", path, strerror(errno));
             return -1;
+        }
     int t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    if (xioctl(e->fd, VIDIOC_STREAMON, &t))
+    if (xioctl(e->fd, VIDIOC_STREAMON, &t)) {
+        LOGE("h264: %s: the encoder does not start (input): %s (see dmesg)", path, strerror(errno));
         return -1;
+    }
     t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    if (xioctl(e->fd, VIDIOC_STREAMON, &t))
+    if (xioctl(e->fd, VIDIOC_STREAMON, &t)) {
+        LOGE("h264: %s: the encoder does not start (output): %s (see dmesg)", path, strerror(errno));
         return -1;
+    }
     LOGI("h264: %s, %dx%d, %d kbit/s, key frame every %d", path, c->width, c->height, c->kbps, c->gop);
     return 0;
 }
