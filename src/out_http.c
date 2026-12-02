@@ -425,10 +425,10 @@ static void serve_h264(out_http_t *o, int fd, bool mp4)
     if (!send_all(fd, hdr, (size_t)hn) || (mp4 && !send_all(fd, init.p, init.n)))
         goto out;
 
-    /* A client with more than ~0.5 s of video unsent skips to the next key frame. Not less: a key frame
+    /* A client with more than ~0.25 s of video unsent skips to the next key frame. Not less: a key frame
      * alone can be 100 KB, and every skip asks for another one. */
-    const size_t half_s = (size_t)o->cfg.h264_kbps * 1000 / 8 / 2;
-    const size_t max_queued = half_s > 131072 ? half_s : 131072;
+    const size_t quarter_s = (size_t)o->cfg.h264_kbps * 1000 / 8 / 4;
+    const size_t max_queued = quarter_s > 131072 ? quarter_s : 131072;
     bool need_key = true;
     uint32_t fno = 1;
     while (atomic_load(&o->run)) {
@@ -669,7 +669,7 @@ out_http_t *out_http_start(const http_cfg_t *cfg, frame_pub_t *pub)
     if (o->cfg.quality <= 0)
         o->cfg.quality = 70;
     if (o->cfg.h264_kbps <= 0)
-        o->cfg.h264_kbps = 3000;
+        o->cfg.h264_kbps = 10000;
     o->pub = pub;
     pthread_mutex_init(&o->mu, NULL);
     pthread_cond_init(&o->cv, NULL);

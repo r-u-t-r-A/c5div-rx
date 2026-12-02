@@ -233,7 +233,7 @@ static void usage(void)
 "      --web-port N        (default 80 and 8080)   --web-fps N (30)   --jpeg-quality N (70)\n"
 "      --h264 auto|hw|ffmpeg|off   web viewer H.264: auto = the hardware encoder if there is one\n"
 "                          (Pi: bcm2835-codec), ffmpeg = libx264 child process (PC); else MJPEG\n"
-"      --h264-kbps N       H.264 bit rate                                     (default 3000)\n"
+"      --h264-kbps N       H.264 bit rate                                    (default 10000)\n"
 "      --deint bob|weave   (default bob: 50/60 fps, lowest latency)\n"
 "      --no-osd            hide the receiver signal bars\n"
 "\n"
@@ -292,7 +292,7 @@ int main(int argc, char **argv)
 
     const char *src_spec = "smi", *outputs = "hdmi,web", *rec_path = NULL, *hdmi_mode = "auto";
     bool rx_b = true, fast = false, osd = true, stretch = false;
-    int web_port = 0, web_fps = 30, jpeg_q = 70, h264_kbps = 3000;
+    int web_port = 0, web_fps = 30, jpeg_q = 70, h264_kbps = 10000;
     h264_kind_t h264 = H264_AUTO;
     deint_t deint = DEINT_BOB;
     bool div_given = false;

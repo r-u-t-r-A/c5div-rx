@@ -247,6 +247,9 @@ static struct {
     int done_cap[8], ndone_cap;
     unsigned cap_used[8];
     bool force, started, cbr;
+    int skip_every;         /* drop every n-th picture, like the Pi's rate control on noise */
+    int skipped;
+    struct timeval ts_in, ts_cap[8];
     int bitrate, iperiod, repeat;
     int pictures, bad_pixels;
     bool streaming;
@@ -269,6 +272,7 @@ static void fake_emit(const uint8_t *d, size_t n)
         return;
     memcpy(fk.mem + CAP_BASE + (size_t)c * CAP_SZ, d, n);
     fk.cap_used[c] = (unsigned)n;
+    fk.ts_cap[c] = fk.ts_in;    /* V4L2_BUF_FLAG_TIMESTAMP_COPY */
     fk.done_cap[fk.ndone_cap++] = c;
 }
 
@@ -290,6 +294,12 @@ static void fake_encode(int idx)
     static const uint8_t hdr[] = {0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0xac, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80};
     static const uint8_t idr[] = {0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21};
     static const uint8_t pslice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x22};
+    fk.pictures++;
+    fk.done_out[fk.ndone_out++] = idx;
+    if (fk.skip_every && fk.pictures % fk.skip_every == 0 && !fk.force) {
+        fk.skipped++;
+        return;
+    }
     if (!fk.started) {
         fake_emit(hdr, sizeof(hdr));    /* bcm2835: the headers come in a buffer of their own */
         fk.started = true;
@@ -304,8 +314,6 @@ static void fake_encode(int idx)
         fake_emit(pslice, sizeof(pslice));
     }
     fk.force = false;
-    fk.pictures++;
-    fk.done_out[fk.ndone_out++] = idx;
 }
 
 int __real_open(const char *p, int fl, ...);
@@ -419,6 +427,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
                 errno = EINVAL;
                 return -1;
             }
+            fk.ts_in = b->timestamp;
             fake_encode((int)b->index);
         }
         return 0;
@@ -439,6 +448,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         b->m.planes[0].bytesused = fk.cap_used[b->index];
         b->m.planes[0].data_offset = 0;
         b->flags = 0;
+        b->timestamp = fk.ts_cap[b->index];
         return 0;
     }
     case VIDIOC_STREAMON:
@@ -524,13 +534,34 @@ static void test_v4l2(int w, int h)
     CHECK(r.with_sps == 2 && r.sps_ok, "SPS/PPS in front of each key frame, also the header-only first buffer");
     bool times = true;
     for (int i = 0; i < 12; i++)
-        times = times && fabs(r.t[i] - (10.0 + i / 30.0)) < 1e-9;
+        times = times && fabs(r.t[i] - (10.0 + i / 30.0)) < 1e-6;   /* microsecond timestamps */
     CHECK(times, "times come back with their pictures");
     frame_t bad = f;
     bad.h = h == 576 ? 480 : 576;
     CHECK(h264enc_encode(e, &bad, 11, false) == -1, "another picture size is refused (reopen)");
     h264enc_close(e);
     CHECK(!fk.streaming, "stopped on close");
+
+    /* the encoder drops every third picture: no stalls, the rest keep their times */
+    memset(&r, 0, sizeof(r));
+    fk.started = false;
+    fk.pictures = fk.skipped = 0;
+    fk.skip_every = 3;
+    e = h264enc_open(&c);
+    const double t0 = now_s();
+    for (int i = 0; i < 12; i++)
+        h264enc_encode(e, &f, 20.0 + i / 30.0, false);
+    const double took = now_s() - t0;
+    CHECK(r.n == 8 && fk.skipped == 4, "dropped pictures: %d out of 12 (%d dropped)", r.n, fk.skipped);
+    /* pictures 3, 6, 9, 12 (1-based) are dropped */
+    bool tok = r.n == 8;
+    for (int i = 0, k = 0; i < 12 && tok; i++)
+        if ((i + 1) % 3 != 0)
+            tok = fabs(r.t[k++] - (20.0 + i / 30.0)) < 1e-6;   /* microsecond timestamps */
+    CHECK(tok, "the others keep their own times");
+    CHECK(took < 0.2, "no stall on dropped pictures (%.0f ms for 12)", took * 1000);
+    h264enc_close(e);
+    fk.skip_every = 0;
     frame_release(&f);
 
     fk.present = false;

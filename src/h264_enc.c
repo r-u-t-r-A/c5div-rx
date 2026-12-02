@@ -35,6 +35,7 @@ struct h264enc {
     double tq[64];
     int tq_head, tq_n;
     unsigned emitted;
+    double cur_t;           /* v4l2: time of the picture being handed out */
 
     /* v4l2 */
     int fd;
@@ -42,7 +43,10 @@ struct h264enc {
     map_t out[NOUT], cap[NCAP];
     int nout, ncap;
     bool busy[NOUT];
-    uint64_t frame_no;
+    /* The buffer timestamp is the picture's time in microseconds; it comes back with the output. The encoder's
+     * rate control goes by it, so it must be the real time (picture numbers there made it drop most pictures). */
+    uint64_t in_us;         /* newest picture queued */
+    uint64_t out_us;        /* newest picture that came out */
 
     /* ffmpeg */
     pid_t pid;
@@ -83,7 +87,7 @@ static void on_au(void *ctx, const uint8_t *au, size_t n, bool key)
 {
     h264enc_t *e = ctx;
     h264_out_t o = {
-        .au = au, .n = n, .key = key, .t = tq_pop(e),
+        .au = au, .n = n, .key = key, .t = e->cfg.kind == H264_FFMPEG ? tq_pop(e) : e->cur_t,
         .sps = e->as.sps, .sps_len = e->as.sps_len, .pps = e->as.pps, .pps_len = e->as.pps_len,
     };
     e->emitted++;
@@ -334,6 +338,10 @@ static int drain_cap(h264enc_t *e)
             return -1;
         const map_t *m = &e->cap[b.index];
         const uint32_t off = pl[0].data_offset, used = pl[0].bytesused;
+        const uint64_t us = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
+        e->cur_t = us ? (double)us * 1e-6 : now_s();
+        if (us > e->out_us)
+            e->out_us = us;
         if (!(b.flags & V4L2_BUF_FLAG_ERROR) && used > off && used <= m->len)
             h264_au_feed(&e->as, (const uint8_t *)m->p + off, used - off, on_au, e);
         if (queue_cap(e, (int)b.index))
@@ -342,8 +350,16 @@ static int drain_cap(h264enc_t *e)
     }
 }
 
+/* Queue a picture and collect whatever the encoder has finished. The encoder
+ * drops pictures it cannot fit in the bit rate (on noise, most of them), so
+ * this never waits long for a particular one: outputs are matched to their
+ * pictures by the buffer timestamp. */
 static int v4l2_encode(h264enc_t *e, const frame_t *f, double t, bool force_key)
 {
+    if (drain_cap(e) < 0) {
+        LOGE("h264: reading the encoder failed: %s", strerror(errno));
+        return -1;
+    }
     reclaim_out(e);
     int idx = -1;
     for (int tries = 0; idx < 0 && tries < 2; tries++) {
@@ -353,8 +369,10 @@ static int v4l2_encode(h264enc_t *e, const frame_t *f, double t, bool force_key)
                 break;
             }
         if (idx < 0) {
-            struct pollfd p = {.fd = e->fd, .events = POLLOUT};
-            poll(&p, 1, 100);
+            struct pollfd p = {.fd = e->fd, .events = POLLIN | POLLOUT};
+            poll(&p, 1, 40);
+            if (drain_cap(e) < 0)
+                return -1;
             reclaim_out(e);
         }
     }
@@ -382,24 +400,25 @@ static int v4l2_encode(h264enc_t *e, const frame_t *f, double t, bool force_key)
     struct v4l2_buffer b = {.index = (uint32_t)idx, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                             .memory = V4L2_MEMORY_MMAP, .m.planes = pl, .length = 1,
                             .field = V4L2_FIELD_NONE};
-    e->frame_no++;
-    b.timestamp.tv_sec = (time_t)(e->frame_no / 1000000);
-    b.timestamp.tv_usec = (suseconds_t)(e->frame_no % 1000000);
+    uint64_t us = t > 0 ? (uint64_t)llround(t * 1e6) : 1;
+    if (us <= e->in_us)
+        us = e->in_us + 1;
+    e->in_us = us;
+    b.timestamp.tv_sec = (time_t)(us / 1000000);
+    b.timestamp.tv_usec = (suseconds_t)(us % 1000000);
     if (xioctl(e->fd, VIDIOC_QBUF, &b)) {
         LOGE("h264: queueing a picture failed: %s", strerror(errno));
         return -1;
     }
     e->busy[idx] = true;
-    tq_push(e, t);
 
-    /* wait for this picture (a header-only buffer may come first) */
-    const unsigned want = e->emitted + 1;
-    const double until = now_s() + 0.25;
-    while (e->emitted < want) {
-        struct pollfd p = {.fd = e->fd, .events = POLLIN};
+    /* Give this picture a moment (the Pi takes 10-20 ms) so it goes out without waiting for the next one. */
+    const double until = now_s() + 0.03;
+    while (e->out_us < us) {
         const double left = until - now_s();
         if (left <= 0)
             break;
+        struct pollfd p = {.fd = e->fd, .events = POLLIN};
         if (poll(&p, 1, (int)(left * 1000) + 1) < 0 && errno != EINTR)
             return -1;
         if (drain_cap(e) < 0) {
