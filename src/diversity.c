@@ -291,8 +291,10 @@ static void *combiner_thread(void *arg)
                 ts.tv_sec++;
                 ts.tv_nsec -= 1000000000L;
             }
-            int rc = pthread_cond_timedwait(&dv->cv, &dv->mu, &ts);
-            if (rc == ETIMEDOUT && dv->cfg.realtime && now_s() - dv->last_out_wall > 0.3) {
+            pthread_cond_timedwait(&dv->cv, &dv->mu, &ts);
+            /* No field for 0.3 s: the blue no-signal frame, repeated. Not only on a timeout: the decoders
+             * wake this thread every capture block, also when they find nothing. */
+            if (dv->cfg.realtime && now_s() - dv->last_out_wall > 0.3) {
                 pthread_mutex_unlock(&dv->mu);
                 osd_info_t osd;
                 fill_osd(dv, &osd);
