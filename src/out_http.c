@@ -46,6 +46,10 @@
 #include "outputs.h"
 
 #define AU_RING 32
+/* Duration written for every picture: 0.1 s, longer than the real interval. Browsers (MSE) treat a jump of more
+ * than twice the last duration as a break and drop everything up to the next key frame; with the real interval,
+ * every picture the encoder dropped did that (a stall of up to a second). Later pictures simply start earlier. */
+#define FRAG_DUR (FMP4_TIMESCALE / 10)
 
 typedef struct {
     bytes_t data;           /* Annex-B */
@@ -112,11 +116,11 @@ static const char k_page[] =
     "const sleep=t=>new Promise(r=>setTimeout(r,t));"
     "function mjpeg(){codec='MJPEG';h.style.display='none';v.style.display='block';v.src='/stream.mjpg?'+Date.now()}"
     "v.onerror=()=>{if(codec=='MJPEG')setTimeout(()=>{v.src='/stream.mjpg?'+Date.now()},1000)};"
-    /* keep playing close to the newest picture */
+    /* keep playing close to the newest picture (every picture lasts 0.1 s: see FRAG_DUR) */
     "function edge(sb){const b=h.buffered;if(!b.length)return;"
-    "const st=b.start(b.length-1),end=b.end(b.length-1);"
-    "if(h.currentTime<st||end-h.currentTime>0.5)h.currentTime=Math.max(st,end-0.04);"
-    "lag=end-h.currentTime;h.playbackRate=lag>0.15?1.15:1;"
+    "const st=b.start(b.length-1),end=b.end(b.length-1)-0.1;"
+    "if(h.currentTime<st||end-h.currentTime>0.5)h.currentTime=Math.max(st,end-0.03);"
+    "lag=Math.max(0,end-h.currentTime);h.playbackRate=lag>0.15?1.15:1;"
     "if(h.paused)h.play().catch(()=>{});"
     "if(!sb.updating&&h.currentTime-b.start(0)>30)sb.remove(0,h.currentTime-10)}"
     /* 'ok': played until the stream ended, 'no': not available, 'err': no connection */
@@ -298,10 +302,7 @@ static void h264_on_au(void *ctx, const h264_out_t *a)
         uint64_t dts = t > 0 ? (uint64_t)llround(t * FMP4_TIMESCALE) : 0;
         if (o->au_seq && dts <= o->last_dts)
             dts = o->last_dts + 1;
-        /* the next picture's time is not known yet: assume the last interval */
-        uint32_t dur = (uint32_t)(FMP4_TIMESCALE / o->cfg.fps);
-        if (o->au_seq && dts - o->last_dts < FMP4_TIMESCALE / 2)
-            dur = (uint32_t)(dts - o->last_dts);
+        const uint32_t dur = FRAG_DUR;
         au_slot_t *sl = &o->ring[(o->au_seq + 1) % AU_RING];
         sl->data.n = 0;
         if (bytes_put(&sl->data, a->au, a->n)) {
@@ -324,6 +325,8 @@ static void *h264_thread(void *arg)
     h264enc_t *enc = NULL;
     uint64_t fseq = 0;
     double last = 0, busy_at = 0, retry_at = 0;
+    const char *td = getenv("C5DIV_TEST_H264_DROP");    /* share of pictures to leave out (testing) */
+    const double test_drop = td ? atof(td) : 0;
     while (atomic_load(&o->run)) {
         double now = now_s();
         if (atomic_load(&o->h264_streamers) == 0) {
@@ -341,6 +344,8 @@ static void *h264_thread(void *arg)
         if (now - last < 1.0 / o->cfg.fps - 0.002)
             continue;
         last = now;
+        if (test_drop > 0 && (double)rand() / RAND_MAX < test_drop)
+            continue;   /* test only: like the Pi's encoder dropping pictures */
         if (enc && h264enc_encode(enc, &o->hfr, o->hfr.t_wall > 0 ? o->hfr.t_wall : now,
                                   atomic_exchange(&o->key_req, false)) == 0)
             continue;
