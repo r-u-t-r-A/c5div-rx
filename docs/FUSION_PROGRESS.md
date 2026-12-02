@@ -45,9 +45,16 @@ need HTTPS, which the AP does not have. MJPEG stays as the fallback.
 - PC: plays in Chrome with `--h264 ffmpeg`, about 2 frames of buffer; MJPEG fallback with `--h264 off` and `/?mjpeg`.
   `test_h264`: muxer checked with ffprobe/ffmpeg, encoder against a fake bcm2835-codec (padded lines, headers in a
   buffer of their own, key frames on request).
-- Still to do, on the Pi (only when the VRX is free): deploy; check that `/dev/video11` is found (log line
-  `h264: /dev/video11 ...`), the picture on a phone and a laptop, the latency next to MJPEG (toggle button), CPU
-  with `-v` (`h264` thread), and the bit rate (`--h264-kbps`; noise and flywheel snow cost the most).
+- On the Pi (2026-12-02, kernel 6.18): runs; `/dev/video11` lines are padded to 768 bytes.
+  - Constant bit rate mode is listed but breaks STREAMON ("Failed enabling i/p port, ret -3" in dmesg): variable
+    bit rate only.
+  - The encoder drops pictures that do not fit the bit rate instead of raising QP (no V4L2 control for it; fixed QP
+    does not stop it). Measured with 90 pictures: moderate noise 90/90 at 3 Mbit/s; pure noise 18/90 at 3,
+    54/90 at 10, 79/90 at 25 Mbit/s. Timestamps do not matter (real time and 1 us apart give the same).
+  - The first version waited up to 250 ms for each picture, so every dropped one stalled the stream (~3 fps in
+    snow). Now pictures are queued and outputs matched by their buffer timestamp; default 10 Mbit/s (MJPEG in snow:
+    ~25 Mbit/s).
+- Still to do: check with the real feed after these changes (frame rate, latency next to MJPEG, CPU with `-v`).
 
 ## Findings
 

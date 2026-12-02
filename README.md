@@ -132,8 +132,8 @@ sudo c5div record --seconds 5 -O cap.raw   # raw capture, replay with -s file:ca
 - **Channel display:** the master receiver tells the other one and the Pi which channel it is
   on; the web viewer shows it. See [docs/WIRING.md](docs/WIRING.md#channel-link).
 - **Web** (`-o web`, ports 80 and 8080): `/` is a fullscreen viewer with receiver status.
-  It plays H.264 from the Pi's hardware encoder (bcm2835-codec, about 3 Mbit/s instead of
-  10+ for MJPEG) through Media Source Extensions, and falls back to MJPEG when the browser
+  It plays H.264 from the Pi's hardware encoder (bcm2835-codec, 10 Mbit/s; MJPEG takes up
+  to about 25) through Media Source Extensions, and falls back to MJPEG when the browser
   or the Pi cannot do H.264 (older iPhones: iOS 17.1 or newer has it). The button at the top
   switches between the two; `/?mjpeg` opens MJPEG directly. Streams: `/stream.mp4`
   (fragmented MP4), `/stream.h264` (raw, for `ffplay`/VLC), `/stream.mjpg`, plus
@@ -151,7 +151,8 @@ sudo c5div record --seconds 5 -O cap.raw   # raw capture, replay with -s file:ca
 --no-flywheel           stop decoding when the sync is lost (freezes on the last picture)
 --h264 auto|hw|ffmpeg|off   web viewer H.264 (auto: the hardware encoder if present, else MJPEG;
                         ffmpeg: libx264 child process, for trying the viewer on a PC)
---h264-kbps N           H.264 bit rate (default 3000)
+--h264-kbps N           H.264 bit rate (default 10000). The encoder drops pictures that do
+                        not fit: noisy video needs more, snow never fits
 --std pal|ntsc          skip auto-detection
 --deint weave           full vertical resolution, combing on motion (default bob = 50/60 fps)
 --hq                    20-tap sinc resampler (more CPU)
