@@ -79,13 +79,14 @@ vlc --demux=mjpeg --network-caching=100 http://$PI/stream.mjpg
 
 H.264 (needs a build with H.264 and the Pi's hardware encoder):
 ```
-ffplay -f h264 -fflags nobuffer -flags low_delay -framedrop http://$PI/stream.h264
+ffplay -f h264 -framerate 60 -fflags nobuffer -flags low_delay -framedrop http://$PI/stream.h264
 vlc --demux=h264 --network-caching=100 http://$PI/stream.h264
 ```
 or `ffplay -fflags nobuffer http://$PI/stream.mp4`.
 
 Give the format explicitly (`-f mpjpeg`, `-f h264`, `--demux`): left to guess, the players often fail on these
-streams.
+streams. The raw H.264 stream has no timestamps: ffplay plays it at `-framerate` (default 25), so with 60 it shows
+each picture as soon as it arrives instead of running behind or stuttering.
 
 ## When a stream does not open
 
